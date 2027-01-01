@@ -1,0 +1,149 @@
+name: Build munch kernel + KernelSU Next
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Kernel commit of your ROM (uname -r, after -g)"
+        default: "71b13e62f057"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Get kernel source
+        run: |
+          git clone --filter=blob:none -b lineage-23.2 https://github.com/LineageOS/android_kernel_xiaomi_sm8250 kernel
+          cd kernel
+          git checkout "${{ inputs.kernel_ref }}"
+          git submodule update --init --recursive
+
+      - name: Get clang
+        run: |
+          mkdir clang
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-16.0.0_r4/clang-r563880c.tar.gz" | tar -xz -C clang
+
+      - name: Add KernelSU Next (legacy, non-GKI)
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s aff55cb161b41be6668079b32db9b8609c7640fa
+          # stop if we did not get exactly the tested KernelSU Next version
+          test "$(git -C KernelSU-Next rev-parse HEAD)" = "aff55cb161b41be6668079b32db9b8609c7640fa"
+
+      - name: Fix KernelSU Next for this kernel
+        working-directory: kernel
+        run: |
+          # this kernel already declares copy_to_kernel_nofault, so drop KernelSU's macro with the same name
+          grep -q 'copy_to_kernel_nofault' include/linux/uaccess.h
+          sed -i '/^#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)$/{N;/define copy_to_kernel_nofault/{:a;N;/#endif/!ba;d}}' KernelSU-Next/kernel/hook/patch_memory.c
+          ! grep -q 'define copy_to_kernel_nofault' KernelSU-Next/kernel/hook/patch_memory.c
+
+          # add filter_count ourselves, hidden from genksyms so vendor module CRCs stay unchanged
+          sed -i '/^\tint mode;$/a #ifndef __GENKSYMS__\n\tatomic_t filter_count;\n#endif' include/linux/seccomp.h
+          sed -i '/#include <linux\/thread_info.h>/a #ifndef __GENKSYMS__\n#include <linux/atomic.h>\n#endif' include/linux/seccomp.h
+          grep -q 'atomic_t filter_count;' include/linux/seccomp.h
+
+      - name: Add KernelSU manual hooks
+        working-directory: kernel
+        run: |
+          cat > ../hooks.py <<'EOF'
+          import re
+
+          def patch(path, pattern, before='', after='', count=1):
+              src = open(path).read()
+              src, n = re.subn(pattern, lambda m: before + m.group(0) + after, src, count=count)
+              assert n == count, (path, pattern, n)
+              open(path, 'w').write(src)
+
+          def decl(proto):
+              return '#ifdef CONFIG_KSU\nextern ' + proto + ';\n#endif\n'
+
+          def call(stmt):
+              return '#ifdef CONFIG_KSU\n\t' + stmt + '\n#endif\n'
+
+          patch('fs/exec.c', r'static int do_execveat_common\(',
+                before=decl('int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)'))
+          patch('fs/exec.c', r'(?=\treturn __do_execve_file\(fd, filename, argv, envp, flags, NULL\);)',
+                before=call('if (!IS_ERR(filename))\n\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);'))
+
+          patch('fs/open.c', r'long do_faccessat\(int dfd',
+                before=decl('int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags)'))
+          patch('fs/open.c', r'(?=\tif \(mode & ~S_IRWXO\))',
+                before=call('ksu_handle_faccessat(&dfd, &filename, &mode, NULL);'))
+
+          patch('fs/read_write.c', r'SYSCALL_DEFINE3\(read, unsigned int, fd',
+                before=decl('void ksu_handle_sys_read(unsigned int fd)'))
+          patch('fs/read_write.c', r'(?=\treturn ksys_read\(fd, buf, count\);)',
+                before=call('ksu_handle_sys_read(fd);'))
+
+          patch('fs/stat.c', r'SYSCALL_DEFINE4\(newfstatat,',
+                before=decl('int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)')
+                     + decl('void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr)'))
+          patch('fs/stat.c', r'(?=\terror = vfs_fstatat\(dfd, filename, &stat, flag\);\n\tif \(error\)\n\t\treturn error;\n\treturn cp_new_stat(64)?\()',
+                before=call('ksu_handle_stat(&dfd, &filename, &flag);'), count=2)
+          patch('fs/stat.c', r'SYSCALL_DEFINE2\(newfstat, unsigned int, fd[^{]*\{[^}]*?error = cp_new_stat\(&stat, statbuf\);\n',
+                after=call('ksu_handle_newfstat_ret(&fd, &statbuf);'))
+
+          patch('kernel/reboot.c', r'SYSCALL_DEFINE4\(reboot,',
+                before=decl('int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)'))
+          patch('kernel/reboot.c', r'(?=\t/\* We only trust the superuser with rebooting)',
+                before=call('ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);'))
+
+          # volume-down safe mode
+          patch('drivers/input/input.c', r'void input_event\(struct input_dev \*dev,',
+                before=decl('int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value)'))
+          patch('drivers/input/input.c', r'void input_event\(struct input_dev \*dev,[^{]*\{\n\tunsigned long flags;\n',
+                after=call('ksu_handle_input_handle_event(&type, &code, &value);'))
+          EOF
+          python3 ../hooks.py
+          grep -q 'ksu_handle_sys_reboot' kernel/reboot.c
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          ARGS="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          mkdir -p out
+          cp "$GITHUB_WORKSPACE/munch.config" out/.config
+          scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK -d KSU_SYSCALL_TABLE_HOOK
+          # keep the stock version string (no -dirty) so vendor modules still match
+          touch .scmversion
+          scripts/config --file out/.config -d LOCALVERSION_AUTO --set-str LOCALVERSION "-perf-g$(git rev-parse --short=12 HEAD)"
+          make $ARGS olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          make -j"$(nproc)" $ARGS prepare
+          make -j"$(nproc)" $ARGS security/selinux/
+          # KernelSU patches fs/namespace.c while its own folder is built, so build that folder first
+          make -j"$(nproc)" $ARGS drivers/kernelsu/
+          grep -q '^int path_umount' fs/namespace.c
+          make -k -j"$(nproc)" $ARGS Image
+          echo "Kernel release: $(cat out/include/config/kernel.release)"
+          test "$(cat out/include/config/kernel.release)" = "4.19.325-cip131-st15-perf-g71b13e62f057"
+
+      - name: Make flashable boot.img
+        run: |
+          test -f ramdisk.img
+          cat > pack.py <<'EOF'
+          import struct,sys
+          k=open(sys.argv[1],'rb').read(); r=open(sys.argv[2],'rb').read()
+          h=struct.pack('<8s4I4II1536s',b'ANDROID!',len(k),len(r),0x200001ac,1580,0,0,0,0,3,b'')
+          pad=lambda b:b+bytes(-len(b)%4096)
+          open(sys.argv[3],'wb').write(pad(h)+pad(k)+pad(r))
+          EOF
+          python3 pack.py kernel/out/arch/arm64/boot/Image ramdisk.img boot-ksun.img
+          ls -l boot-ksun.img
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: munch-ksun-boot
+          path: boot-ksun.img
